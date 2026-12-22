@@ -51,9 +51,12 @@ class SampleVaultTest(unittest.TestCase):
         code, out, _ = self.cli("update")
         self.assertEqual(code, 0)
         idx = self.index()
-        self.assertEqual(len(idx["paths"]), 16)
+        self.assertEqual(len(idx["paths"]), 17)
         self.assertGreater(len(idx["edges"]), 20)
         self.assertEqual([b[1] for b in idx["broken"]], ["Competitor Teardown"])
+        tour = idx["paths"].index("Projects/Markdown Link Tour.md")
+        notes = idx["paths"].index("Projects/Notes.md")
+        self.assertIn([tour, notes, "l", 3, 0], idx["edges"])
         for name in ("index.json", "terms.json", "REPORT.md", "changes.jsonl"):
             self.assertTrue(os.path.exists(os.path.join(self.cache, name)), name)
 
@@ -106,6 +109,52 @@ class SampleVaultTest(unittest.TestCase):
         web = paths.index("Projects/Website Redesign.md")
         acme = paths.index("Clients/Acme Corp.md")
         self.assertTrue(any(e[0] == web and e[1] == acme for e in idx["edges"]))
+
+    def test_markdown_links_resolve_only_relative_to_origin(self):
+        source = "Projects/Link examples.md"
+        with open(os.path.join(self.vault, source), "w", encoding="utf-8") as f:
+            f.write(
+                "# Link examples\n"
+                "[Project notes](Notes.md#heading)\n"
+                "[Client](../Clients/Acme%20Corp.md#contract)\n"
+                "[Same client](<../Clients/Acme Corp.md> \"title\")\n"
+                "[Missing](Missing%20Guide.md#intro)\n"
+                "[Not local](Acme%20Corp.md)\n"
+                "[External](https://example.invalid/Remote.md) "
+                "[Mail](mailto:contact@example.invalid) [Here](#heading)\n"
+                "![Image](diagram.png) [Other](notes.txt)\n"
+                "`[Inline code](Inline.md)`\n"
+                "~~~md\n[Fenced code](Fenced.md)\n~~~\n"
+            )
+        self.cli("update")
+        idx = self.index()
+        paths = idx["paths"]
+        src = paths.index(source)
+        edges = [(paths[dest], kind, line) for origin, dest, kind, line, _ in idx["edges"]
+                 if origin == src]
+        self.assertEqual(edges, [("Projects/Notes.md", "l", 2),
+                                 ("Clients/Acme Corp.md", "l", 3)])
+        self.assertEqual([(target, line) for origin, target, line in idx["broken"]
+                          if origin == src], [("Missing Guide.md", 5), ("Acme Corp.md", 6)])
+
+    def test_incremental_update_reparses_legacy_markdown_link_records(self):
+        source = "Projects/Legacy link.md"
+        with open(os.path.join(self.vault, source), "w", encoding="utf-8") as f:
+            f.write("# Legacy link\n[Project notes](Notes.md)\n")
+        self.cli("update")
+        idx = self.index()
+        idx["notes"][source].pop("ml", None)
+        src = idx["paths"].index(source)
+        idx["edges"] = [edge for edge in idx["edges"] if edge[0] != src]
+        with open(os.path.join(self.cache, "index.json"), "w", encoding="utf-8") as f:
+            json.dump(idx, f)
+        _, out, _ = self.cli("update")
+        self.assertIn("1 read · 0 new · 0 changed", out)
+        idx = self.index()
+        self.assertIn([src, idx["paths"].index("Projects/Notes.md"), "l", 2, 0],
+                      idx["edges"])
+        _, out, _ = self.cli("update")
+        self.assertIn("0 read", out)
 
     # ----------------------------------------------------------------- search
 
@@ -259,18 +308,18 @@ class SampleVaultTest(unittest.TestCase):
         with open(os.path.join(self.cache, "config.json"), "w", encoding="utf-8") as f:
             json.dump({"language": "pt"}, f)
         _, out, _ = self.cli("update")
-        self.assertIn("16 read", out)
+        self.assertIn("17 read", out)
 
     def test_ignore_folders_config(self):
         os.makedirs(self.cache, exist_ok=True)
         with open(os.path.join(self.cache, "config.json"), "w", encoding="utf-8") as f:
             json.dump({"ignore_folders": ["Inbox", "node_modules"]}, f)
         self.cli("update")
-        self.assertEqual(len(self.index()["paths"]), 14)
+        self.assertEqual(len(self.index()["paths"]), 15)
 
     def test_recent(self):
         _, out, _ = self.cli("recent", "--days", "1")
-        self.assertIn("Notes modified in the last 1 days: 16", out)
+        self.assertIn("Notes modified in the last 1 days: 17", out)
 
 
 class ShrinkGuardTest(unittest.TestCase):

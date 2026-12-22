@@ -111,10 +111,12 @@ Any agent that can run a shell command can use it; the output is plain text.
 ## How it works
 
 1. **Scan** the vault for `.md` files and compare modification time and size with the cache.
-2. **Extract** each changed note: frontmatter, headings (with line ranges), `[[wikilinks]]` and
-   embeds (code blocks and inline code are skipped), tags, tasks, a one-line summary and term counts.
-3. **Resolve links** the way Obsidian does (by name, alias or path; case-insensitive). When two notes
-   share a name the link is marked **ambiguous** instead of silently picking one.
+2. **Extract** each changed note: frontmatter, headings (with line ranges), `[[wikilinks]]`,
+   embeds and inline Markdown links (code blocks and inline code are skipped), tags, tasks,
+   a one-line summary and term counts.
+3. **Resolve wikilinks** by name, alias or path, case-insensitively. A wikilink to a shared name is
+   marked **ambiguous**. Markdown links such as `[text](Folder/Note%20Name.md#heading)` are matched
+   by path relative to the containing note; missing notes appear in `audit`.
 4. **Detect communities** with a standard-library Louvain implementation and label them by their most
    connected notes.
 5. **Answer queries** from the index, reading a file only to print an excerpt.
@@ -122,7 +124,8 @@ Any agent that can run a shell command can use it; the output is plain text.
 ## Limitations
 
 - Lexical search only (no embeddings). It is fast and predictable, but it will not find synonyms.
-- Only `[[wikilinks]]` become graph edges. Standard Markdown links `[text](note.md)` are not parsed yet.
+- Markdown graph edges are limited to inline links to relative `.md` paths. External URLs,
+  anchor-only links, images and reference-style links do not become edges.
 - The frontmatter parser handles `key: value`, inline lists and `- item` lists, not full YAML.
 - Tokenisation targets Latin-script languages. Stemming exists for English and Portuguese only.
 

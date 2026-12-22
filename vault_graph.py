@@ -30,11 +30,13 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import sys
 import time
 import unicodedata
 from collections import Counter, defaultdict, deque
+from urllib.parse import unquote
 
 __version__ = "0.1.0"
 
@@ -243,6 +245,11 @@ RE_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*(?:[ \t]#+)?[ \t]*$")
 RE_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 RE_INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1")
 RE_LINK = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
+RE_MARKDOWN_LINK = re.compile(
+    r"""(?<![!\\])\[[^\[\]\n]*\]\([ \t]*(?:<([^<>\n]+)>|([^()\s<>]+))"""
+    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*\)"""
+)
+RE_URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z\d+.-]*:")
 RE_TAG = re.compile(r"(?<![\w/&#:='\"(\[\]`.\-])#([^\s#\[\]{}(),.;:!?\"'`|<>*=+\\]+)")
 RE_TASK = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[(.)\]\s+(.*)$")
 RE_DUE = re.compile(r"(?:due|deadline|\U0001F4C5)\s*:?\s*(\d{4}-\d{2}-\d{2})", re.I)
@@ -333,7 +340,8 @@ def extract(rel, text):
     Record keys (kept short because the index holds one per note):
       n name, fm frontmatter, fmp frontmatter problems, sm summary,
       sec sections [level, title, first_line, last_line, chars], lk links
-      [target, anchor, kind(l|e), line, where(fm|c)], tg tags {tag: count},
+      [target, anchor, kind(l|e), line, where(fm|c)], ml Markdown links
+      [path, anchor, line], tg tags {tag: count},
       tf tasks [line, open(1|0), text, section, due], fl lines with inline fields (a::b),
       nl number of lines, ch number of characters.
     """
@@ -346,6 +354,7 @@ def extract(rel, text):
         pref.append(pref[-1] + len(line) + 1)
 
     headings, links, tasks = [], [], []
+    markdown_links = []
     tags = Counter()
     fields = 0
     fence = None
@@ -378,6 +387,13 @@ def extract(rel, text):
         for m in RE_LINK.finditer(s):
             target, anchor = split_link(m.group(2))
             links.append([target, anchor, "e" if m.group(1) else "l", i + 1, "c"])
+        for m in RE_MARKDOWN_LINK.finditer(s):
+            target, _, anchor = (m.group(1) or m.group(2)).partition("#")
+            target = unquote(target)
+            if (not target.lower().endswith(".md") or target.startswith("/")
+                    or "\\" in target or RE_URI_SCHEME.match(target)):
+                continue
+            markdown_links.append([target, unquote(anchor), i + 1])
         if not mh:
             for m in RE_TAG.finditer(s):
                 tg = m.group(1).rstrip("/")
@@ -424,6 +440,7 @@ def extract(rel, text):
         "sm": summary_of(fm, lines, start),
         "sec": sections,
         "lk": links,
+        "ml": markdown_links,
         "tg": dict(tags),
         "tf": tasks,
         "fl": fields,
@@ -491,9 +508,12 @@ def update_index(force=False, quiet=False):
     new, changed = [], []
     notes, term_rows = {}, {}
     read_count = 0
+    refreshed = False
     for rel, (mt, sz) in found.items():
         old = prev.get(rel)
-        if not force and old and old.get("mt") == mt and old.get("sz") == sz and rel in prev_terms:
+        # Older cache entries must be parsed even when the file is unchanged.
+        has_markdown_links = old is not None and "ml" in old
+        if not force and has_markdown_links and old.get("mt") == mt and old.get("sz") == sz and rel in prev_terms:
             notes[rel] = old
             term_rows[rel] = prev_terms[rel]
             continue
@@ -504,7 +524,7 @@ def update_index(force=False, quiet=False):
             continue
         read_count += 1
         h = hashlib.sha1(raw).hexdigest()[:16]
-        if not force and old and old.get("h") == h and rel in prev_terms:
+        if not force and has_markdown_links and old.get("h") == h and rel in prev_terms:
             old["mt"], old["sz"] = mt, sz
             notes[rel] = old
             term_rows[rel] = prev_terms[rel]
@@ -517,9 +537,11 @@ def update_index(force=False, quiet=False):
             new.append(rel)
         elif old.get("h") != h:
             changed.append(rel)  # a forced re-index of identical text is not a change
+        elif not has_markdown_links:
+            refreshed = True
     removed = [p for p in prev if p not in notes]
 
-    if not (new or changed or removed) and not force and idx.get("edges") is not None:
+    if not (new or changed or removed or refreshed) and not force and idx.get("edges") is not None:
         if not quiet:
             print_summary(idx, read_count, new, changed, removed)
         return idx
@@ -611,6 +633,7 @@ def build_graph(idx):
     for p in paths:
         r = notes[p]
         lks = list(r["lk"])
+        lks.extend([path, anchor, "l", line, "md"] for path, anchor, line in r.get("ml", []))
         for key in link_props:
             for a in as_list(r["fm"].get(key)):
                 if isinstance(a, str) and a.strip() and "[[" not in a:
@@ -620,7 +643,12 @@ def build_graph(idx):
                 continue  # template placeholders
             if not target.strip():
                 continue  # [[#Heading]] points at the note itself
-            dest, amb = resolve(target, p)
+            if where == "md":
+                # Resolve against indexed paths only, relative to the source note.
+                relative = posixpath.normpath(posixpath.join(posixpath.dirname(p), target))
+                dest, amb = (relative if relative in pos else None), False
+            else:
+                dest, amb = resolve(target, p)
             if dest is None:
                 if kind == "a":
                     continue  # a frontmatter value that is not a note name is just a label
